@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Cytokinetic genes</title>
+<style>
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #fff; color: #222; }
+  #login { max-width: 22rem; margin: 18vh auto; padding: 0 1rem; }
+  #login h1 { font-size: 1.3rem; font-weight: 600; }
+  #login input { width: 100%; box-sizing: border-box; padding: .6rem; font-size: 1rem; margin: .5rem 0; }
+  #login button { padding: .6rem 1.2rem; font-size: 1rem; cursor: pointer; }
+  #login-error { color: #b00020; min-height: 1.4rem; }
+</style>
+</head>
+<body>
+<div id="login" hidden>
+  <h1>Cytokinetic genes</h1>
+  <form id="login-form">
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" autofocus>
+    <button type="submit">Open</button>
+    <p id="login-error"></p>
+  </form>
+</div>
+<div id="app"></div>
+<script>
+// Public loader: asks for the password, derives the key, decrypts the core chunk and starts the app.
+// Chunk format: 12-byte IV, then AES-256-GCM ciphertext of the gzip-compressed content.
+(function () {
+  const KEY_STORE = "ck_key";
+  let key = null;
+  let core = null;
+
+  function fromHex(hex) {
+    const bytes = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+    return bytes;
+  }
+
+  function toBase64(bytes) {
+    return btoa(String.fromCharCode.apply(null, bytes));
+  }
+
+  function fromBase64(text) {
+    return Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  }
+
+  async function deriveKey(password, params) {
+    const material = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+    return crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt: fromHex(params.salt), iterations: params.iterations, hash: "SHA-256" },
+      material, { name: "AES-GCM", length: 256 }, true, ["decrypt"]);
+  }
+
+  async function gunzip(bytes) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  async function decryptFile(file) {
+    const response = await fetch(file);
+    if (!response.ok) throw new Error("Could not load " + file);
+    const data = new Uint8Array(await response.arrayBuffer());
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: data.slice(0, 12) }, key, data.slice(12));
+    return gunzip(new Uint8Array(plain));
+  }
+
+  const CK = {
+    bytes: async name => decryptFile(core.manifest[name]),
+    text: async name => new TextDecoder().decode(await CK.bytes(name)),
+    json: async name => JSON.parse(await CK.text(name)),
+    blobUrl: async (name, type) => URL.createObjectURL(new Blob([await CK.bytes(name)], { type })),
+    has: name => name in core.manifest,
+    logout: () => { sessionStorage.removeItem(KEY_STORE); location.reload(); },
+    get core() { return core; },
+  };
+
+  async function start() {
+    const style = document.createElement("style");
+    style.textContent = core.css;
+    document.head.appendChild(style);
+    document.getElementById("login").hidden = true;
+    document.title = core.config.title;
+    new Function("CK", core.app_js)(CK);
+  }
+
+  async function tryKey(newKey) {
+    key = newKey;
+    core = JSON.parse(new TextDecoder().decode(await decryptFile("d/core.bin")));
+    await start();
+  }
+
+  async function init() {
+    const params = await (await fetch("params.json")).json();
+    const stored = sessionStorage.getItem(KEY_STORE);
+    if (stored) {
+      try {
+        await tryKey(await crypto.subtle.importKey("raw", fromBase64(stored), "AES-GCM", true, ["decrypt"]));
+        return;
+      } catch (e) {
+        sessionStorage.removeItem(KEY_STORE);
+      }
+    }
+    document.getElementById("login").hidden = false;
+    document.getElementById("login-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const error = document.getElementById("login-error");
+      error.textContent = "Checking...";
+      try {
+        const derived = await deriveKey(document.getElementById("password").value, params);
+        await tryKey(derived);
+        sessionStorage.setItem(KEY_STORE, toBase64(new Uint8Array(await crypto.subtle.exportKey("raw", derived))));
+      } catch (e) {
+        error.textContent = "Wrong password.";
+      }
+    });
+  }
+
+  init();
+})();
+
+</script>
+</body>
+</html>
